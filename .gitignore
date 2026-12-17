@@ -1,1 +1,11 @@
 static/node_modules
+# Local artifacts that must never be committed.
+credentials.json
+credentials*.json
+*.csv
+category_weights_df.csv
+__pycache__/
+.pytest_cache/
+.venv/
+.env
+*.log

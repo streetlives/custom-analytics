@@ -1,0 +1,56 @@
+# STREET-37: lint + unit tests + docker build smoke on every PR/push to main.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Lint (flake8)
+        run: flake8 db.py ga4.py main.py metrics.py location_category_snapshot.py tests
+
+      - name: Test (pytest)
+        run: pytest -v
+
+  docker-build:
+    # Build-only smoke test: proves the image builds; never pushes.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the image
+        run: docker build -t streetlives-analytics:ci .
+
+      - name: Smoke-test /healthz inside the image
+        run: |
+          docker run -d --rm --name analytics-smoke -p 8000:8000 streetlives-analytics:ci
+          trap 'docker stop analytics-smoke >/dev/null 2>&1 || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:8000/healthz >/dev/null 2>&1; then
+              echo "healthz OK"
+              curl -fsS http://localhost:8000/healthz
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::healthz did not answer within 60s"
+          exit 1

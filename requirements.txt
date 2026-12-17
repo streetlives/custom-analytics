@@ -1,7 +1,13 @@
-fastapi[standard]
-psycopg2
-wheel
-google-analytics-data
-pandas
-python-dotenv
-google-cloud-bigquery
+# STREET-37: pinned direct dependencies, frozen from a clean install that the
+# test suite passes against. Upgrade deliberately, one dependency at a time,
+# never as a side effect of an unpinned resolve.
+#
+# psycopg2 choice: psycopg2-binary, not psycopg2. The container image has no
+# Heroku buildpack libpq to compile against, and psycopg2-binary's wheels work
+# everywhere this app runs (Docker, CI, the snapshot CLI). See Dockerfile.
+fastapi[standard]==0.168.1
+psycopg2-binary==2.9.13
+google-analytics-data==0.23.3
+pandas==3.1.2
+python-dotenv==1.2.4
+google-cloud-bigquery==3.47.2
