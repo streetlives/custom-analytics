@@ -31,7 +31,7 @@ import traceback
 import uuid
 
 from dotenv import load_dotenv
-import psycopg2
+import db
 
 load_dotenv()
 
@@ -155,13 +155,14 @@ RUN_COLUMNS = [
 
 
 def connect():
-    conn = psycopg2.connect(
-        dbname=os.environ.get('DATABASE_NAME'),
-        user=os.environ.get('DATABASE_USER'),
-        password=os.environ.get('DATABASE_PASSWORD'),
-        host=os.environ.get('DATABASE_HOST'),
-        port=os.environ.get('DATABASE_PORT'),
-    )
+    """Read-only, verified-TLS connection via the shared db helper.
+
+    db.connection() already opens with sslmode=verify-full, connect_timeout
+    and default_transaction_read_only=on, so the explicit set_session here
+    is belt-and-braces: it keeps the read-only guarantee even if db.py's
+    session characteristics ever change for the web app.
+    """
+    conn = db.connect()
     conn.set_session(readonly=True)
     return conn
 

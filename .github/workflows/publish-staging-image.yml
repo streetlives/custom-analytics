@@ -1,0 +1,182 @@
+# STREET-37: build and publish the staging container image (publish only).
+#
+# Mirrors streetlives-api's publish-staging-artifact.yml: dispatch-only plus
+# a build-only job on push paths; the publishing job assumes the publish-only
+# role over OIDC, pushes to ECR, and records provenance in the artifacts
+# bucket. Nothing here deploys anything.
+#
+# The role is created by streetlives-infra (separate change); this repo
+# does NOT use GitHub's immutable-ID subject template, so the trust is:
+#   sub: repo:streetlives/custom-analytics:environment:STAGING_IMAGES
+name: Publish staging image (publish only)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm-account:
+        description: Type the AWS account id the image will be published to. Required as a guard against a misconfigured role.
+        required: true
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  # Required to mint the OIDC web identity token for the publish role.
+  id-token: write
+
+concurrency:
+  # One publish at a time: a concurrent push could interleave the ECR
+  # manifest and provenance writes for the same commit.
+  group: publish-staging-image
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  TARGET_ACCOUNT: '804253134887'
+  ECR_REPOSITORY: staging-streetlives-analytics
+  # Same bucket family the streetlives-api publisher writes to; scoped to
+  # this component's prefix by the role policy.
+  ARTIFACT_BUCKET: staging-streetlives-artifacts
+  ARTIFACT_PREFIX: streetlives-analytics/provenance/
+  ECR_REGISTRY: 804253134887.dkr.ecr.us-east-1.amazonaws.com
+
+jobs:
+  # Push-path builds never touch AWS credentials.
+  build-only:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Build the image
+        run: docker build -t ${{ env.ECR_REPOSITORY }}:${{ github.sha }} .
+
+  publish:
+    if: github.event_name == 'workflow_dispatch'
+    # The STAGING_IMAGES environment (protected by branch rules and
+    # required reviewers in this repo) is what makes the publisher role
+    # assumable at all; its policy can only push to the staging ECR repo
+    # and put objects under the provenance prefix.
+    runs-on: ubuntu-latest
+    environment: STAGING_IMAGES
+    steps:
+      - name: Check the dispatch is from main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::Publishing is only allowed from main (ref: ${GITHUB_REF})." >&2
+          exit 1
+
+      - uses: actions/checkout@v4
+        with:
+          # The tip check below compares the dispatched SHA against main's
+          # remote tip, so a shallow clone suffices for the build.
+          fetch-depth: 1
+
+      - name: Check the dispatch is for the tip of main
+        run: |
+          set -euo pipefail
+          tip="$(git ls-remote origin refs/heads/main | awk '{print $1}')"
+          if [ "$tip" != "${{ github.sha }}" ]; then
+            echo "::error::main has moved on (tip $tip, dispatched ${{ github.sha }})." >&2
+            exit 1
+          fi
+
+      # Everything up to here runs without any AWS credentials.
+      - name: Configure AWS credentials (publish-only role)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::804253134887:role/streetlives-custom-analytics-publisher
+          aws-region: us-east-1
+          audience: sts.amazonaws.com
+
+      - name: Guard the identity
+        run: |
+          set -euo pipefail
+          account="$(aws sts get-caller-identity --query Account --output text)"
+          if [ "$account" != "${{ env.TARGET_ACCOUNT }}" ]; then
+            echo "::error::Refusing to publish: authenticated as account $account." >&2
+            exit 1
+          fi
+          confirmed="${{ github.event.inputs.confirm-account }}"
+          if [ "$confirmed" != "${{ env.TARGET_ACCOUNT }}" ]; then
+            echo "::error::confirm-account input ($confirmed) does not match the target account." >&2
+            exit 1
+          fi
+
+      - name: Login to Amazon ECR
+        run: |
+          set -euo pipefail
+          aws ecr get-login-password --region "${{ env.AWS_REGION }}" \
+            | docker login --username AWS --password-stdin "${{ env.ECR_REGISTRY }}"
+
+      - name: Build, tag and push the image
+        id: push
+        run: |
+          set -euo pipefail
+          sha="$(git rev-parse HEAD)"
+          remote="${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}"
+          docker build -t "${remote}:${sha}" -t "${remote}:latest" .
+          docker push "${remote}:${sha}"
+          docker push "${remote}:latest"
+          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${remote}:${sha}" | sed 's/.*@//')"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Write provenance
+        run: |
+          set -euo pipefail
+          sha="${{ steps.push.outputs.sha }}"
+          digest="${{ steps.push.outputs.digest }}"
+          key="${{ env.ARTIFACT_PREFIX }}${sha}.json"
+          cat > "provenance-${sha}.json" <<EOF
+          {
+            "component": "streetlives-analytics",
+            "source_commit": "${sha}",
+            "image_repository": "${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}",
+            "image_digest": "${digest}",
+            "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          }
+          EOF
+          cat "provenance-${sha}.json"
+          aws s3api put-object \
+            --bucket "${{ env.ARTIFACT_BUCKET }}" \
+            --key "$key" \
+            --body "provenance-${sha}.json" \
+            --content-type application/json \
+            --metadata "source-commit=${sha}" \
+            --query VersionId --output text | tee provenance-version-id.txt
+
+      - name: Verify the published object
+        run: |
+          set -euo pipefail
+          sha="${{ steps.push.outputs.sha }}"
+          key="${{ env.ARTIFACT_PREFIX }}${sha}.json"
+          version="$(cat provenance-version-id.txt)"
+          remote_sha="$(aws s3api head-object \
+            --bucket "${{ env.ARTIFACT_BUCKET }}" \
+            --key "$key" \
+            --version-id "$version" \
+            --query 'Metadata."source-commit"' --output text)"
+          if [ "$remote_sha" != "$sha" ]; then
+            echo "::error::Provenance object metadata does not match the built commit." >&2
+            exit 1
+          fi
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Staging image published"
+            echo ""
+            echo "- Commit: \`${{ steps.push.outputs.sha || github.sha }}\`"
+            echo "- Repository: \`${{ env.ECR_REPOSITORY }}\`"
+            echo "- Digest: \`${{ steps.push.outputs.digest || 'not recorded' }}\`"
+            echo "- Provenance: \`s3://${{ env.ARTIFACT_BUCKET }}/${{ env.ARTIFACT_PREFIX }}${{ steps.push.outputs.sha || github.sha }}.json\`"
+            echo "- Object version: \`$(cat provenance-version-id.txt 2>/dev/null || echo not recorded)\`"
+            echo ""
+            echo "Publishing deploys nothing. To release this image, point the"
+            echo "staging Fargate service at the digest above through a"
+            echo "streetlives-infra change."
+          } >> "$GITHUB_STEP_SUMMARY"
