@@ -36,7 +36,7 @@ env:
   ECR_REPOSITORY: staging-streetlives-analytics
   # Same bucket family the streetlives-api publisher writes to; scoped to
   # this component's prefix by the role policy.
-  ARTIFACT_BUCKET: staging-streetlives-artifacts
+  ARTIFACT_BUCKET: staging-streetlives-api-artifacts
   ARTIFACT_PREFIX: streetlives-analytics/provenance/
   ECR_REGISTRY: 804253134887.dkr.ecr.us-east-1.amazonaws.com
 
@@ -117,9 +117,8 @@ jobs:
           set -euo pipefail
           sha="$(git rev-parse HEAD)"
           remote="${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}"
-          docker build -t "${remote}:${sha}" -t "${remote}:latest" .
+          docker build -t "${remote}:${sha}" .
           docker push "${remote}:${sha}"
-          docker push "${remote}:latest"
           digest="$(docker inspect --format='{{index .RepoDigests 0}}' "${remote}:${sha}" | sed 's/.*@//')"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
